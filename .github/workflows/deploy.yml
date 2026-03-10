@@ -1,0 +1,209 @@
+name: Deploy — Terraform Apply & Kubernetes Rollout
+
+on:
+  push:
+    branches: [main]
+    paths:
+      - "terraform/**"
+      - "kubernetes/**"
+      - ".github/workflows/deploy.yml"
+  workflow_dispatch:
+    inputs:
+      environment:
+        description: "Target environment"
+        required: true
+        default: "staging"
+        type: choice
+        options: [staging, production]
+      confirm_production:
+        description: "Type 'DEPLOY PRODUCTION' to confirm a production deploy"
+        required: false
+        type: string
+
+permissions:
+  contents: read
+  id-token: write   # OIDC — no long-lived keys stored in GitHub
+
+env:
+  TF_VERSION: "1.7.5"
+
+jobs:
+  # ---------------------------------------------------------------------------
+  # Determine target environment from push branch or manual dispatch
+  # ---------------------------------------------------------------------------
+  resolve-env:
+    name: Resolve Environment
+    runs-on: ubuntu-latest
+    outputs:
+      environment: ${{ steps.set.outputs.environment }}
+    steps:
+      - id: set
+        run: |
+          if [[ "${{ github.event_name }}" == "workflow_dispatch" ]]; then
+            echo "environment=${{ github.event.inputs.environment }}" >> $GITHUB_OUTPUT
+          else
+            echo "environment=staging" >> $GITHUB_OUTPUT
+          fi
+
+  # ---------------------------------------------------------------------------
+  # Production gate — manual dispatch with explicit confirmation required
+  # ---------------------------------------------------------------------------
+  production-gate:
+    name: Production Gate
+    runs-on: ubuntu-latest
+    needs: resolve-env
+    if: needs.resolve-env.outputs.environment == 'production'
+    steps:
+      - name: Verify confirmation string
+        run: |
+          if [[ "${{ github.event.inputs.confirm_production }}" != "DEPLOY PRODUCTION" ]]; then
+            echo "Production deploy requires confirm_production = 'DEPLOY PRODUCTION'"
+            exit 1
+          fi
+
+  # ---------------------------------------------------------------------------
+  # Terraform apply
+  # ---------------------------------------------------------------------------
+  terraform-apply:
+    name: Terraform Apply
+    runs-on: ubuntu-latest
+    needs: [resolve-env]
+    if: |
+      always() &&
+      needs.resolve-env.result == 'success' &&
+      (needs.resolve-env.outputs.environment != 'production' || needs.production-gate.result == 'success')
+    environment: ${{ needs.resolve-env.outputs.environment }}
+    env:
+      ENVIRONMENT: ${{ needs.resolve-env.outputs.environment }}
+
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Authenticate to GCP via Workload Identity Federation
+        uses: google-github-actions/auth@v2
+        with:
+          workload_identity_provider: ${{ secrets.GCP_WORKLOAD_IDENTITY_PROVIDER }}
+          service_account: ${{ secrets.GCP_TERRAFORM_SA_EMAIL }}
+
+      - name: Set up Terraform ${{ env.TF_VERSION }}
+        uses: hashicorp/setup-terraform@v3
+        with:
+          terraform_version: ${{ env.TF_VERSION }}
+
+      - name: terraform init
+        working-directory: terraform/
+        run: |
+          terraform init \
+            -backend-config="bucket=${{ secrets.TF_STATE_BUCKET }}" \
+            -input=false
+          terraform workspace new "$ENVIRONMENT" 2>/dev/null || terraform workspace select "$ENVIRONMENT"
+
+      - name: terraform apply
+        working-directory: terraform/
+        env:
+          DATADOG_API_KEY: ${{ secrets.DATADOG_API_KEY }}
+          DATADOG_APP_KEY: ${{ secrets.DATADOG_APP_KEY }}
+          TF_VAR_project_id: ${{ secrets.GCP_PROJECT_ID }}
+          TF_VAR_environment: ${{ env.ENVIRONMENT }}
+          TF_VAR_pagerduty_service_key_secret: ${{ secrets.PAGERDUTY_KEY_SECRET }}
+        run: terraform apply -auto-approve -input=false
+
+      - name: Capture Terraform outputs
+        id: tf-outputs
+        working-directory: terraform/
+        run: |
+          echo "cluster_name=$(terraform output -raw cluster_name)" >> $GITHUB_OUTPUT
+          echo "cluster_region=$(terraform output -raw cluster_region)" >> $GITHUB_OUTPUT
+
+  # ---------------------------------------------------------------------------
+  # Kubernetes rollout
+  # ---------------------------------------------------------------------------
+  kubernetes-deploy:
+    name: Kubernetes Rollout
+    runs-on: ubuntu-latest
+    needs: [resolve-env, terraform-apply]
+    environment: ${{ needs.resolve-env.outputs.environment }}
+    env:
+      ENVIRONMENT: ${{ needs.resolve-env.outputs.environment }}
+      CLUSTER_NAME: ${{ needs.terraform-apply.outputs.cluster_name }}
+      CLUSTER_REGION: ${{ needs.terraform-apply.outputs.cluster_region }}
+
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Authenticate to GCP via Workload Identity Federation
+        uses: google-github-actions/auth@v2
+        with:
+          workload_identity_provider: ${{ secrets.GCP_WORKLOAD_IDENTITY_PROVIDER }}
+          service_account: ${{ secrets.GCP_DEPLOY_SA_EMAIL }}
+
+      - name: Configure kubectl
+        uses: google-github-actions/get-gke-credentials@v2
+        with:
+          cluster_name: ${{ env.CLUSTER_NAME }}
+          location: ${{ env.CLUSTER_REGION }}
+          project_id: ${{ secrets.GCP_PROJECT_ID }}
+
+      - name: Apply Kubernetes manifests
+        run: |
+          kubectl apply -f kubernetes/namespace.yaml
+          kubectl apply -f kubernetes/configmap.yaml
+          kubectl apply -f kubernetes/deployment.yaml
+          kubectl apply -f kubernetes/service.yaml
+          kubectl apply -f kubernetes/hpa.yaml
+          kubectl apply -f kubernetes/monitoring/
+
+      - name: Wait for rollout
+        run: |
+          NAMESPACE="${ENVIRONMENT}"
+          kubectl rollout status deployment/api-service -n "$NAMESPACE" --timeout=300s
+
+      - name: Deploy Datadog Agent via Helm
+        run: |
+          DD_API_KEY=$(gcloud secrets versions access latest \
+            --secret="datadog-api-key" \
+            --project="${{ secrets.GCP_PROJECT_ID }}")
+
+          helm repo add datadog https://helm.datadoghq.com
+          helm repo update
+
+          helm upgrade --install datadog-agent datadog/datadog \
+            --namespace datadog \
+            --create-namespace \
+            --values kubernetes/monitoring/datadog-agent.yaml \
+            --set datadog.apiKey="$DD_API_KEY" \
+            --set datadog.clusterName="${{ env.CLUSTER_NAME }}" \
+            --set datadog.tags[0]="env:${{ env.ENVIRONMENT }}" \
+            --wait \
+            --timeout 5m
+
+      - name: Smoke test — API service reachable
+        run: |
+          # Confirm at least 1 pod in Running state
+          READY=$(kubectl get pods -n "$ENVIRONMENT" \
+            -l app=api-service \
+            --field-selector=status.phase=Running \
+            --no-headers | wc -l | tr -d ' ')
+          if [[ "$READY" -lt 1 ]]; then
+            echo "No Running pods found for api-service in $ENVIRONMENT"
+            exit 1
+          fi
+          echo "api-service: $READY running pod(s)"
+
+      - name: Notify Slack on success
+        if: success()
+        run: |
+          curl -sS -X POST "${{ secrets.SLACK_WEBHOOK_URL }}" \
+            -H 'Content-Type: application/json' \
+            --data '{
+              "text": ":white_check_mark: *Deploy succeeded* — `'"${{ env.ENVIRONMENT }}"'` | `'"${{ env.CLUSTER_NAME }}"'` | <'"${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}"'|View run>"
+            }'
+
+      - name: Notify Slack on failure
+        if: failure()
+        run: |
+          curl -sS -X POST "${{ secrets.SLACK_WEBHOOK_URL }}" \
+            -H 'Content-Type: application/json' \
+            --data '{
+              "text": ":x: *Deploy FAILED* — `'"${{ env.ENVIRONMENT }}"'` | Triggered by `'"${{ github.actor }}"'` | <'"${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}"'|View run>"
+            }'

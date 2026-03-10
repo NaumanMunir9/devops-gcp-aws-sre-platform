@@ -1,0 +1,114 @@
+# SLO Definitions — GCP SRE Platform
+# These definitions are the source of truth for SLO targets.
+# Terraform resources in modules/datadog-monitoring/main.tf enforce them automatically.
+# Changes to targets MUST go through code review — never change in Datadog UI.
+
+version: "1.0"
+last_updated: "2026-03-10"
+owner: "sre-team"
+
+slos:
+  - id: api-availability
+    name: "API Availability"
+    description: >
+      Percentage of API requests that return a non-5xx HTTP response.
+      Excludes 4xx (client errors) from the error count.
+    type: metric
+    sli:
+      good_events: "sum:trace.web.request.hits{env:production,http.status_code:!5*}.as_count()"
+      total_events: "sum:trace.web.request.hits{env:production}.as_count()"
+    targets:
+      - window: 30d
+        target: 99.9
+        warning: 99.8
+    error_budget_minutes_per_month: 43.8   # 0.1% of 43,200 min/month
+    burn_rate_alerts:
+      - severity: p1
+        name: "Fast Burn (>14×)"
+        short_window: 1h
+        long_window: 5h
+        burn_rate: 14.4
+        notification: "pagerduty + slack-#incidents"
+        rationale: >
+          At 14.4× burn rate over 1h, the monthly error budget will be consumed
+          within ~2h. Requires immediate P1 response.
+      - severity: p2
+        name: "Slow Burn (>6×)"
+        short_window: 6h
+        long_window: 1d
+        burn_rate: 6.0
+        notification: "slack-#sre-alerts + jira"
+        rationale: >
+          At 6× burn rate over 6h, the budget will exhaust in ~5 days.
+          Requires P2 investigation within 30 minutes.
+
+  - id: api-latency
+    name: "API P99 Latency"
+    description: >
+      Percentage of API requests with P99 response time below 500ms.
+    type: monitor
+    sli:
+      metric: "p99:trace.web.request{env:production}"
+      threshold_ms: 500
+    targets:
+      - window: 30d
+        target: 99.5
+        warning: 99.0
+    burn_rate_alerts:
+      - severity: p2
+        name: "Latency P99 > 500ms"
+        evaluation_window: 5m
+        notification: "slack-#sre-alerts"
+
+  - id: error-rate
+    name: "API Error Rate"
+    description: >
+      Percentage of API requests that do NOT return a 5xx error.
+      Target: error rate below 0.1%.
+    type: metric
+    sli:
+      good_events: "sum:trace.web.request.hits{env:production,http.status_code:!5*}.as_count()"
+      total_events: "sum:trace.web.request.hits{env:production}.as_count()"
+    targets:
+      - window: 30d
+        target: 99.9
+        warning: 99.8
+
+  - id: synthetic-availability
+    name: "External Synthetic Availability"
+    description: >
+      External synthetic check from 5 Datadog probe locations every 60 seconds.
+      Measures availability as seen by external users, not just internal metrics.
+    type: monitor
+    sli:
+      check_type: synthetics_api
+      check_frequency_seconds: 60
+      probe_locations:
+        - aws:us-east-1
+        - aws:eu-west-1
+        - aws:ap-southeast-1
+        - aws:us-west-2
+        - gcp:us-central1
+    targets:
+      - window: 30d
+        target: 99.9
+        warning: 99.8
+    burn_rate_alerts:
+      - severity: p2
+        name: "Synthetic Check Failing"
+        notification: "slack-#sre-alerts"
+
+review_cadence:
+  frequency: "monthly"
+  process: >
+    1. Review remaining error budget at end of month.
+    2. If budget > 50% remaining: consider tightening the target.
+    3. If budget < 10% remaining: initiate reliability sprint.
+    4. Never loosen SLO targets without written justification and eng lead sign-off.
+
+feature_freeze_policy:
+  trigger: "error_budget_remaining < 10%"
+  action: >
+    No new feature deployments to production until error budget recovers above 10%.
+    Bug fixes and reliability work are permitted.
+    Engineering Lead must approve any exception.

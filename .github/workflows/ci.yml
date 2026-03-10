@@ -1,0 +1,205 @@
+name: CI — Terraform Validate, Lint & Plan
+
+on:
+  pull_request:
+    branches: [main]
+    paths:
+      - "terraform/**"
+      - "kubernetes/**"
+      - ".github/workflows/ci.yml"
+
+permissions:
+  contents: read
+  id-token: write        # required for GCP OIDC Workload Identity Federation
+  pull-requests: write   # required to post plan comment on PR
+
+env:
+  TF_VERSION: "1.7.5"
+  TFLINT_VERSION: "v0.50.3"
+
+jobs:
+  # ---------------------------------------------------------------------------
+  # Job 1: Static analysis (no GCP credentials needed)
+  # ---------------------------------------------------------------------------
+  static-analysis:
+    name: Static Analysis
+    runs-on: ubuntu-latest
+
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Set up Terraform ${{ env.TF_VERSION }}
+        uses: hashicorp/setup-terraform@v3
+        with:
+          terraform_version: ${{ env.TF_VERSION }}
+
+      - name: terraform fmt check
+        run: terraform fmt --check --recursive terraform/
+        # Formatting drift is a code smell that erodes readability. Fail fast.
+
+      - name: Install tflint
+        run: |
+          curl -sLo tflint.zip \
+            "https://github.com/terraform-linters/tflint/releases/download/${{ env.TFLINT_VERSION }}/tflint_linux_amd64.zip"
+          unzip -q tflint.zip
+          sudo mv tflint /usr/local/bin/
+          rm tflint.zip
+
+      - name: tflint — init
+        run: |
+          cd terraform
+          tflint --init
+          # Init Google provider plugin rules
+          tflint --recursive
+
+      - name: checkov — Terraform security scan
+        uses: bridgecrewio/checkov-action@v12
+        with:
+          directory: terraform/
+          framework: terraform
+          output_format: sarif
+          output_file_path: checkov.sarif
+          soft_fail: false
+          skip_check: >-
+            CKV_GCP_24,CKV_GCP_25
+
+      - name: Upload SARIF report to GitHub Security tab
+        if: always()
+        uses: github/codeql-action/upload-sarif@v3
+        with:
+          sarif_file: checkov.sarif
+
+  # ---------------------------------------------------------------------------
+  # Job 2: terraform validate + speculative plan (staging)
+  # ---------------------------------------------------------------------------
+  terraform-plan:
+    name: Terraform Plan (staging)
+    runs-on: ubuntu-latest
+    needs: static-analysis
+    environment: staging
+
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Authenticate to GCP via Workload Identity Federation
+        id: auth
+        uses: google-github-actions/auth@v2
+        with:
+          workload_identity_provider: ${{ secrets.GCP_WORKLOAD_IDENTITY_PROVIDER }}
+          service_account: ${{ secrets.GCP_TERRAFORM_SA_EMAIL }}
+
+      - name: Set up Terraform ${{ env.TF_VERSION }}
+        uses: hashicorp/setup-terraform@v3
+        with:
+          terraform_version: ${{ env.TF_VERSION }}
+          terraform_wrapper: true  # enables terraform output capture for plan comment
+
+      - name: terraform init
+        id: init
+        working-directory: terraform/
+        run: |
+          terraform init \
+            -backend-config="bucket=${{ secrets.TF_STATE_BUCKET }}" \
+            -input=false
+          terraform workspace new staging 2>/dev/null || terraform workspace select staging
+
+      - name: terraform validate
+        id: validate
+        working-directory: terraform/
+        run: terraform validate -no-color
+
+      - name: terraform plan
+        id: plan
+        working-directory: terraform/
+        env:
+          DATADOG_API_KEY: ${{ secrets.DATADOG_API_KEY }}
+          DATADOG_APP_KEY: ${{ secrets.DATADOG_APP_KEY }}
+          TF_VAR_project_id: ${{ secrets.GCP_PROJECT_ID }}
+          TF_VAR_environment: staging
+          TF_VAR_pagerduty_service_key_secret: ${{ secrets.PAGERDUTY_KEY_SECRET }}
+        run: terraform plan -no-color -input=false -out=tfplan 2>&1 | tee plan.txt
+        continue-on-error: true
+
+      - name: Post plan output as PR comment
+        uses: actions/github-script@v7
+        if: github.event_name == 'pull_request'
+        with:
+          script: |
+            const fs = require('fs');
+            const plan = fs.readFileSync('terraform/plan.txt', 'utf8');
+            const truncated = plan.length > 60000
+              ? plan.substring(0, 60000) + '\n\n[Output truncated — see Actions log for full plan]'
+              : plan;
+
+            const body = `## Terraform Plan (staging)
+
+            **Init**: \`${{ steps.init.outcome }}\`
+            **Validate**: \`${{ steps.validate.outcome }}\`
+            **Plan**: \`${{ steps.plan.outcome }}\`
+
+            <details><summary>Show Plan</summary>
+
+            \`\`\`hcl
+            ${truncated}
+            \`\`\`
+
+            </details>
+
+            *Workflow: \`${{ github.workflow }}\` | Run: ${{ github.run_id }}*`;
+
+            const comments = await github.rest.issues.listComments({
+              owner: context.repo.owner,
+              repo: context.repo.repo,
+              issue_number: context.issue.number,
+            });
+
+            const existing = comments.data.find(c =>
+              c.user.login === 'github-actions[bot]' && c.body.startsWith('## Terraform Plan')
+            );
+
+            if (existing) {
+              await github.rest.issues.updateComment({
+                owner: context.repo.owner,
+                repo: context.repo.repo,
+                comment_id: existing.id,
+                body,
+              });
+            } else {
+              await github.rest.issues.createComment({
+                owner: context.repo.owner,
+                repo: context.repo.repo,
+                issue_number: context.issue.number,
+                body,
+              });
+            }
+
+      - name: Fail if plan failed
+        if: steps.plan.outcome == 'failure'
+        run: exit 1
+
+  # ---------------------------------------------------------------------------
+  # Job 3: Kubernetes manifest validation (no cloud credentials needed)
+  # ---------------------------------------------------------------------------
+  k8s-validate:
+    name: Kubernetes Manifest Validation
+    runs-on: ubuntu-latest
+
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install kubeconform
+        run: |
+          curl -sLo kubeconform.tar.gz \
+            "https://github.com/yannh/kubeconform/releases/latest/download/kubeconform-linux-amd64.tar.gz"
+          tar -xzf kubeconform.tar.gz
+          sudo mv kubeconform /usr/local/bin/
+          rm kubeconform.tar.gz
+
+      - name: Validate Kubernetes manifests
+        run: |
+          kubeconform \
+            -strict \
+            -summary \
+            -kubernetes-version 1.29.0 \
+            -ignore-missing-schemas \
+            kubernetes/

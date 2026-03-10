@@ -1,0 +1,72 @@
+# Terraform
+**/.terraform/
+.terraform.lock.hcl
+*.tfstate
+*.tfstate.backup
+*.tfstate.*.backup
+tfplan
+*.tfplan
+.terraform.tfvars
+override.tf
+override.tf.json
+
+# Terraform variable files (may contain secrets)
+*.tfvars
+!terraform.tfvars.example
+
+# Environment / secrets
+.env
+.env.*
+!.env.example
+*.pem
+*.key
+*.crt
+*.p12
+*.jks
+service-account*.json
+credentials*.json
+*-keyfile.json
+
+# Kubernetes secrets / kubeconfig
+kubeconfig
+kubeconfig.yaml
+*.kubeconfig
+
+# Helm
+charts/
+Chart.lock
+
+# OS artifacts
+.DS_Store
+.DS_Store?
+._*
+Thumbs.db
+Desktop.ini
+
+# Editor artifacts
+.idea/
+.vscode/
+*.swp
+*.swo
+*~
+*.orig
+
+# Python
+__pycache__/
+*.py[cod]
+*.egg-info/
+.venv/
+venv/
+dist/
+build/
+
+# Node (if any tooling scripts use JS)
+node_modules/
+npm-debug.log*
+
+# Checkov / tflint cache
+.checkov/
+.tflint.d/
+
+# GitHub Actions local runner artifacts
+.act/

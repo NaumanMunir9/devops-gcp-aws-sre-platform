@@ -1,0 +1,78 @@
+---
+# Application runtime configuration (non-secret values only)
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: api-service-config
+  namespace: production
+  labels:
+    app: api-service
+    team: sre
+data:
+  LOG_LEVEL: "INFO"
+  LOG_FORMAT: "json"
+  METRICS_ENABLED: "true"
+  METRICS_PORT: "9090"
+  TRACING_ENABLED: "true"
+  HEALTH_CHECK_PATH: "/healthz"
+  MAX_CONNECTIONS: "100"
+---
+# PodDisruptionBudget — ensure at least 2 replicas available during maintenance
+apiVersion: policy/v1
+kind: PodDisruptionBudget
+metadata:
+  name: api-service-pdb
+  namespace: production
+  labels:
+    app: api-service
+    team: sre
+spec:
+  minAvailable: 2
+  selector:
+    matchLabels:
+      app: api-service
+---
+# NetworkPolicy — default-deny all ingress, then allow only what's needed
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: default-deny-ingress
+  namespace: production
+spec:
+  podSelector: {}
+  policyTypes:
+    - Ingress
+---
+# Allow ingress to api-service from within the cluster
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: allow-api-service-ingress
+  namespace: production
+spec:
+  podSelector:
+    matchLabels:
+      app: api-service
+  policyTypes:
+    - Ingress
+  ingress:
+    - from:
+        - namespaceSelector: {}   # allow all in-cluster traffic
+      ports:
+        - protocol: TCP
+          port: 8080
+        - protocol: TCP
+          port: 9090
+---
+# ServiceAccount for api-service with Workload Identity annotation
+apiVersion: v1
+kind: ServiceAccount
+metadata:
+  name: api-service-sa
+  namespace: production
+  labels:
+    team: sre
+  annotations:
+    # Bind to the GCP Workload Identity GSA
+    iam.gke.io/gcp-service-account: sre-platform-wi-sa@PROJECT_ID.iam.gserviceaccount.com
+automountServiceAccountToken: false

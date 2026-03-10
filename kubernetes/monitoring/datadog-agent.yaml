@@ -1,0 +1,109 @@
+# Datadog Agent DaemonSet — deployed via Helm (values below)
+# Use: helm upgrade --install datadog-agent datadog/datadog -n datadog -f kubernetes/monitoring/datadog-agent.yaml
+#
+# This values file configures:
+# - APM (traces) + Log collection + Process monitoring
+# - NPM (Network Performance Monitoring)
+# - Cluster Agent for Kubernetes state metrics (KSM)
+# - Workload Identity annotation on the agent ServiceAccount
+# - Taint tolerations so agent runs on observability pool nodes only
+
+datadog:
+  # API key sourced from Kubernetes Secret (populated by init job from Secret Manager)
+  apiKeyExistingSecret: datadog-secret
+  appKeyExistingSecret: datadog-secret
+
+  # Tags applied to all metrics, logs, and traces
+  tags:
+    - "team:sre"
+    - "managed-by:terraform"
+
+  # APM — distributed tracing
+  apm:
+    portEnabled: true
+    socketEnabled: true
+
+  # Log collection — collect all container logs
+  logs:
+    enabled: true
+    containerCollectAll: true
+    autoMultiLineDetection: true
+
+  # Process monitoring — visible in Datadog Live Processes
+  processAgent:
+    enabled: true
+    processCollection: true
+
+  # Network Performance Monitoring
+  networkMonitoring:
+    enabled: true
+
+  # Container image collection (for vuln scanning)
+  containerImageCollection:
+    enabled: true
+
+  # SBOM collection
+  sbom:
+    containerImage:
+      enabled: true
+
+  # Datadog Cluster Checks
+  clusterChecks:
+    enabled: true
+
+  # Enable Kubernetes state metrics via Cluster Agent
+  kubeStateMetricsEnabled: true
+  kubeStateMetricsCore:
+    enabled: true
+
+  # GKE-specific: disable cgroups v1 memory limit workaround (GKE uses v2)
+  systemProbe:
+    enableTCPQueueLength: true
+
+agents:
+  # Tolerate the observability taint so agent schedules on obs-pool nodes
+  tolerations:
+    - key: "observability"
+      operator: "Equal"
+      value: "true"
+      effect: "NoSchedule"
+  # Also schedule on system and app nodes to collect host metrics
+  nodeSelector: {}
+
+  containers:
+    agent:
+      resources:
+        requests:
+          cpu: "200m"
+          memory: "256Mi"
+        limits:
+          cpu: "400m"
+          memory: "512Mi"
+
+  serviceAccount:
+    create: true
+    name: datadog-agent
+    annotations:
+      # Workload Identity — bind agent KSA to GCP SA that can read Secret Manager
+      iam.gke.io/gcp-service-account: sre-platform-wi-sa@PROJECT_ID.iam.gserviceaccount.com
+
+clusterAgent:
+  enabled: true
+  replicas: 2   # HA cluster agent
+
+  resources:
+    requests:
+      cpu: "200m"
+      memory: "256Mi"
+    limits:
+      cpu: "400m"
+      memory: "512Mi"
+
+  # Enable External Metrics Server (for HPA based on Datadog metrics)
+  metricsProvider:
+    enabled: true
+    useDatadogMetrics: true
+
+  admissionController:
+    enabled: true
+    mutateUnlabelled: false   # only inject into pods with admission.datadoghq.com/enabled: "true"

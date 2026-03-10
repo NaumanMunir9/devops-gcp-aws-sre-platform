@@ -1,0 +1,57 @@
+---
+# PodDisruptionBudget for Datadog Cluster Agent — ensure HA during node drain
+apiVersion: policy/v1
+kind: PodDisruptionBudget
+metadata:
+  name: datadog-cluster-agent-pdb
+  namespace: datadog
+  labels:
+    app: datadog
+    team: sre
+spec:
+  minAvailable: 1
+  selector:
+    matchLabels:
+      app.kubernetes.io/name: datadog
+      app.kubernetes.io/component: cluster-agent
+---
+# NetworkPolicy — Datadog Agent pods can reach the Datadog intake endpoint
+# and communicate with the Cluster Agent. No inbound from arbitrary pods.
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: datadog-agent-egress
+  namespace: datadog
+spec:
+  podSelector:
+    matchLabels:
+      app: datadog-agent
+  policyTypes:
+    - Egress
+  egress:
+    # Allow DNS resolution
+    - ports:
+        - protocol: UDP
+          port: 53
+        - protocol: TCP
+          port: 53
+    # Allow HTTPS to Datadog intake (*.datadoghq.com port 443)
+    - ports:
+        - protocol: TCP
+          port: 443
+    # Allow APM trace intake (port 8126) to Datadog Agent
+    - ports:
+        - protocol: TCP
+          port: 8126
+    # Allow communication with Cluster Agent (port 5005)
+    - to:
+        - podSelector:
+            matchLabels:
+              app.kubernetes.io/component: cluster-agent
+      ports:
+        - protocol: TCP
+          port: 5005
+    # Allow Kubelet communication (port 10250)
+    - ports:
+        - protocol: TCP
+          port: 10250
